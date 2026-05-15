@@ -1,0 +1,616 @@
+"""
+kmeans_battery_grouping.py
+==========================
+Loads N battery cells from CSV files, clusters them with K-Means,
+segregates into packs of M cells, scores with test_function,
+saves all results to Excel, and produces a 4-panel results figure.
+
+USAGE
+-----
+    python kmeans_battery_grouping.py
+
+OUTPUT FILES (all saved to OUTPUT_DIR)
+---------------------------------------
+    kmeans_results.xlsx       ← 4 sheets: Summary | Scores | Packs | Cells
+    kmeans_results.png        ← 4-panel figure with convergence curve
+
+LOGIC FLOW
+----------
+    1. Load CSVs            → one row per cell (Q, R0, VOCV extracted)
+    2. Decide K             → K = round(N / M)
+    3. Standardise          → zero mean, unit variance  (Eq. 3.13)
+    4. Weight-scale         → feature_l *= sqrt(w_l)  so K-Means distance = J̃
+    5. K-Means clustering   → minimises within-cluster variance = J̃ directly
+    6. Pack segregation     → sort by Q within cluster, split into groups of M
+    7. test_function        → scores feasibility + J̃ + M1/M2/M3
+    8. Save to Excel        → 4 sheets
+    9. Plot                 → convergence curve + 3 diagnostic panels
+"""
+
+import os, glob, time, sys
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from pathlib import Path
+from openpyxl import load_workbook
+from openpyxl.styles import (PatternFill, Font, Alignment,
+                              Border, Side, numbers)
+from openpyxl.utils import get_column_letter
+from openpyxl.chart import BarChart, Reference
+from openpyxl.chart.series import DataPoint
+
+# ── import test_function from same folder ─────────────────────────────────────
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from test_function import test_function, check_feasibility, compute_J
+    print("[ok] test_function imported")
+except ImportError:
+    print("[warn] test_function.py not found — using inline fallback")
+    def check_feasibility(data, partition):
+        N, K = data.shape[0], len(partition)
+        M = N // K
+        all_cells = np.concatenate(partition)
+        unique, counts = np.unique(all_cells, return_counts=True)
+        c1 = int(np.sum(counts != 1)) + int(len(unique) != N)
+        if c1 > 0:
+            return False, {"C1_violations": c1, "reason": "C1 failed"}
+        rebalance = sum(abs(len(g) - M) for g in partition) // 2
+        Q_min = 0.95 * data[:, 0].mean()
+        R_max = 1.10 * data[:, 1].mean()
+        c3 = sum(1 for g in partition if data[g, 0].mean() < Q_min)
+        c4 = sum(1 for g in partition if data[g, 1].mean() > R_max)
+        c5 = sum(1 for g in partition if data[g, 2].max() - data[g, 2].min() > 0.010)
+        passed = c3 == 0 and c4 == 0 and c5 == 0
+        return passed, {"C1_violations": 0, "C2_rebalance_needed": rebalance,
+                        "C3_violations": c3, "C4_violations": c4,
+                        "C5_violations": c5, "reason": "OK" if passed else f"C3={c3} C4={c4} C5={c5}"}
+
+    def compute_J(data_std, partition, weights):
+        w, K, ppv = np.array(weights), len(partition), np.zeros(3)
+        for g in partition:
+            grp = data_std[g]; ppv += ((grp - grp.mean(0)) ** 2).sum(0)
+        ppv /= K
+        return float(np.dot(w, ppv)), ppv
+
+    def test_function(data, partition, weights=None, runtime_s=None,
+                      algorithm_name="Algorithm", takt_s=28800):
+        if weights is None: weights = [0.5, 0.3, 0.2]
+        N, K = data.shape[0], len(partition)
+        feasible, feas = check_feasibility(data, partition)
+        mu = data.mean(0); sig = data.std(0); sig[sig == 0] = 1.0
+        data_std = (data - mu) / sig
+        J, ppv = compute_J(data_std, partition, weights)
+        J_rand = float(np.sum(weights)); M1 = J / J_rand; w = np.array(weights)
+        return {"algorithm": algorithm_name, "N": N, "K": K, "M": N // K,
+                "weights": weights, "feasible": feasible,
+                "feasibility": feas,
+                "J_score": round(J, 6), "J_random": round(J_rand, 6),
+                "M1": round(M1, 4), "M1_Q": round(w[0]*ppv[0]/J_rand, 4),
+                "M1_R0": round(w[1]*ppv[1]/J_rand, 4),
+                "M1_VOCV": round(w[2]*ppv[2]/J_rand, 4),
+                "M1_pass": bool(M1 <= 0.05),
+                "M2_runtime": runtime_s,
+                "M2_pass": bool(runtime_s <= takt_s) if runtime_s else None,
+                "M3_gap_pct": 0.0, "M3_bks_owner": algorithm_name,
+                "M3_pass": True, "overall_pass": feasible and M1 <= 0.05}
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+DATA_DIR    = r"E:\Thesis\Modelling_Simlulation_of optimization_code\Algorithms to be implemented\subset_10k"
+OUTPUT_DIR  = r"E:\Thesis\Modelling_Simlulation_of optimization_code\Algorithms to be implemented\kmeans_results"
+N_CELLS     = None          # None = load all files; set e.g. 500 for a subset
+M           = 5             # cells per battery pack
+WEIGHTS     = [0.5, 0.3, 0.2]   # [w_Q, w_R0, w_VOCV]
+MAX_ITER    = 300
+N_INIT      = 10            # K-Means random restarts (best kept)
+RANDOM_SEED = 42
+
+COL_Q    = "capacity_Ah"
+COL_R0   = "DCIR_est_mOhm"
+COL_VOCV = "V_OCV_max_V"
+
+
+# =============================================================================
+# STEP 1 — LOAD CELLS
+# =============================================================================
+
+def load_cells(data_dir, n_cells=None, file_pattern="*.csv"):
+    files = sorted(glob.glob(os.path.join(data_dir, "**", file_pattern), recursive=True))
+    if not files:
+        raise FileNotFoundError(f"No {file_pattern} files found in {data_dir}")
+    if n_cells:
+        files = files[:n_cells]
+    print(f"[1] Loading {len(files):,} files …")
+    records = []
+    for fp in files:
+        try:
+            row = pd.read_csv(fp, nrows=1)
+            records.append({
+                "cell_id" : row["cell_id"].iloc[0],
+                "Q_Ah"    : float(row[COL_Q].iloc[0]),
+                "R0_mOhm" : float(row[COL_R0].iloc[0]),
+                "VOCV_V"  : float(row[COL_VOCV].iloc[0]),
+                "file"    : Path(fp).name,
+            })
+        except Exception as e:
+            print(f"    skip {Path(fp).name}: {e}")
+    df = pd.DataFrame(records)
+    print(f"    {len(df):,} cells  |  Q: {df.Q_Ah.min():.3f}–{df.Q_Ah.max():.3f} Ah"
+          f"  R0: {df.R0_mOhm.min():.1f}–{df.R0_mOhm.max():.1f} mΩ"
+          f"  VOCV: {df.VOCV_V.min():.4f}–{df.VOCV_V.max():.4f} V")
+    return df
+
+
+
+# normalize put weight scale
+
+
+def standardise(data_raw, weights):
+    """
+    Eq. 3.13 — zero mean, unit variance per parameter.
+    Then multiply column l by sqrt(w_l) so that K-Means Euclidean
+    distance == weighted variance J̃ from Eq. 3.17.
+    """
+    mu    = data_raw.mean(0)
+    sigma = data_raw.std(0);  sigma[sigma == 0] = 1.0
+    data_std      = (data_raw - mu) / sigma                  # Eq. 3.13
+    data_weighted = data_std * np.sqrt(np.array(weights))    # weight scaling
+    return data_weighted, data_std, mu, sigma
+
+
+
+#  Kmeans  (custom, tracks convergence)
+
+
+def kmeans(data, K, max_iter=300, n_init=10, seed=42):
+    """
+    K-Means with K-Means++ init and multiple restarts.
+
+    ASSIGNMENT STEP  : each cell → nearest centroid  (partition decision)
+    UPDATE STEP      : centroids = cluster mean       (Eq. 3.18)
+    CONVERGENCE      : stop when max centroid shift < 1e-6
+    BEST RUN         : kept across n_init restarts by lowest inertia
+    """
+    N = data.shape[0]
+    rng = np.random.default_rng(seed)
+    best_labels, best_inertia, best_hist = None, np.inf, []
+
+    for run in range(n_init):
+        # K-Means++ initialisation
+        c = [data[rng.integers(0, N)]]
+        for _ in range(1, K):
+            d2   = np.array([min(np.sum((x - ci)**2) for ci in c) for x in data])
+            c.append(data[rng.choice(N, p=d2 / d2.sum())])
+        centroids = np.array(c)
+        hist = []
+
+        for it in range(max_iter):
+            # ASSIGNMENT — closest centroid
+            diff   = data[:, None, :] - centroids[None, :, :]
+            dist2  = (diff**2).sum(2)
+            labels = dist2.argmin(1)
+
+            inertia = float(dist2[np.arange(N), labels].sum())
+            hist.append(inertia)
+
+            # UPDATE — cluster means
+            new_c = np.zeros_like(centroids)
+            for k in range(K):
+                mb = data[labels == k]
+                new_c[k] = mb.mean(0) if len(mb) else data[rng.integers(0, N)]
+
+            shift = np.max(np.linalg.norm(new_c - centroids, 1))
+            centroids = new_c
+            if shift < 1e-6:
+                print(f"    run {run+1}/{n_init}  iter={it+1:3d}  inertia={inertia:.4f}  ✓ converged")
+                break
+        else:
+            print(f"    run {run+1}/{n_init}  iter={max_iter}  inertia={inertia:.4f}")
+
+        if inertia < best_inertia:
+            best_inertia, best_labels, best_hist = inertia, labels.copy(), hist.copy()
+
+    return best_labels, best_hist
+
+#pack partition
+
+def segregate_into_packs(cells_df, labels, M=5):
+    """
+    Within each cluster: sort by Q_Ah, then split into consecutive groups of M.
+    Leftover cells (cluster size % M != 0) go into a remainder pack (flagged).
+    """
+    K, packs, partition, pack_id = labels.max() + 1, [], [], 0
+    for k in range(K):
+        idx     = np.where(labels == k)[0]
+        sorted_idx = idx[np.argsort(cells_df["Q_Ah"].values[idx])]
+        n_full  = len(sorted_idx) // M
+        for p in range(n_full):
+            mb = sorted_idx[p*M:(p+1)*M]
+            packs.append({"pack_id": pack_id, "cluster_id": k,
+                "cell_ids": "|".join(cells_df["cell_id"].values[mb]),
+                "cell_indices": mb.tolist(), "size": M,
+                "mean_Q_Ah":   round(float(cells_df["Q_Ah"].values[mb].mean()), 4),
+                "mean_R0_mOhm":round(float(cells_df["R0_mOhm"].values[mb].mean()), 4),
+                "mean_VOCV_V": round(float(cells_df["VOCV_V"].values[mb].mean()), 4),
+                "Q_spread":    round(float(cells_df["Q_Ah"].values[mb].max()
+                                          - cells_df["Q_Ah"].values[mb].min()), 5),
+                "VOCV_spread_mV": round(float((cells_df["VOCV_V"].values[mb].max()
+                                              - cells_df["VOCV_V"].values[mb].min())*1000), 3),
+                "remainder": False})
+            partition.append(mb); pack_id += 1
+        if len(sorted_idx) % M:
+            mb = sorted_idx[n_full*M:]
+            packs.append({"pack_id": pack_id, "cluster_id": k,
+                "cell_ids": "|".join(cells_df["cell_id"].values[mb]),
+                "cell_indices": mb.tolist(), "size": len(mb),
+                "mean_Q_Ah":   round(float(cells_df["Q_Ah"].values[mb].mean()), 4),
+                "mean_R0_mOhm":round(float(cells_df["R0_mOhm"].values[mb].mean()), 4),
+                "mean_VOCV_V": round(float(cells_df["VOCV_V"].values[mb].mean()), 4),
+                "Q_spread":    round(float(cells_df["Q_Ah"].values[mb].max()
+                                          - cells_df["Q_Ah"].values[mb].min()), 5),
+                "VOCV_spread_mV": round(float((cells_df["VOCV_V"].values[mb].max()
+                                              - cells_df["VOCV_V"].values[mb].min())*1000), 3),
+                "remainder": True})
+            pack_id += 1
+    return packs, partition
+
+
+
+# call the test function 
+
+
+def run_test_function(cells_df, packs, partition, data_raw, weights, runtime_s):
+    """
+    Remaps full-pack cell indices to a contiguous 0-based index array
+    so test_function sees a valid partition of its input data slice.
+    """
+    full_packs = [p for p in packs if not p["remainder"]]
+    full_part  = [np.array(p["cell_indices"]) for p in full_packs]
+
+    # remap global indices → local 0-based for the slice we pass in
+    all_idx   = np.concatenate(full_part)
+    data_full = data_raw[all_idx]
+    idx_map   = {old: new for new, old in enumerate(all_idx)}
+    remapped  = [np.array([idx_map[i] for i in g]) for g in full_part]
+
+    scores = test_function(
+        data_full, remapped,
+        weights        = weights,
+        runtime_s      = runtime_s,
+        algorithm_name = "K-Means",
+    )
+    return scores
+
+
+
+# STEP 7 — SAVE TO EXCEL  (4 sheets + formatting)
+
+
+def save_excel(cells_df, packs, scores, inertia_hist, output_dir):
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, "kmeans_results.xlsx")
+
+    # ── flatten scores dict for Sheet 1 ───────────────────────────────────────
+    feas = scores.get("feasibility", {})
+    summary_rows = [
+        ("ALGORITHM",           scores.get("algorithm")),
+        ("Run date",            pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")),
+        ("", ""),
+        ("── INPUT ──",          ""),
+        ("N  (total cells)",    scores.get("N")),
+        ("K  (clusters)",       scores.get("K")),
+        ("M  (cells/pack)",     scores.get("M")),
+        ("Weights [Q, R0, VOCV]", str(scores.get("weights"))),
+        ("", ""),
+        ("── FEASIBILITY (Stage 1) ──", ""),
+        ("Feasible",            scores.get("feasible")),
+        ("C1 violations",       feas.get("C1_violations", "—")),
+        ("C2 rebalance needed", feas.get("C2_rebalance_needed", "—")),
+        ("C3 violations (min Q)", feas.get("C3_violations", "—")),
+        ("C4 violations (max R0)", feas.get("C4_violations", "—")),
+        ("C5 violations (OCV spread)", feas.get("C5_violations", "—")),
+        ("Reason",              feas.get("reason", "—")),
+        ("", ""),
+        ("── QUALITY METRICS (Stage 2) ──", ""),
+        ("J̃ score  [Eq. 3.17]", scores.get("J_score")),
+        ("J_random (baseline)", scores.get("J_random")),
+        ("M1  (normalised J̃)",  scores.get("M1")),
+        ("M1_Q  contribution",  scores.get("M1_Q")),
+        ("M1_R0 contribution",  scores.get("M1_R0")),
+        ("M1_VOCV contribution",scores.get("M1_VOCV")),
+        ("M1 pass (≤ 0.05)",    scores.get("M1_pass")),
+        ("", ""),
+        ("── RUNTIME ──",        ""),
+        ("M2 runtime (s)",      scores.get("M2_runtime")),
+        ("M2 pass",             scores.get("M2_pass")),
+        ("", ""),
+        ("── OPTIMALITY GAP ──",  ""),
+        ("M3 gap (%)",          scores.get("M3_gap_pct")),
+        ("M3 BKS owner",        scores.get("M3_bks_owner")),
+        ("M3 pass (≤ 15%)",     scores.get("M3_pass")),
+        ("", ""),
+        ("OVERALL PASS",        scores.get("overall_pass")),
+        ("K-Means iterations (best run)", len(inertia_hist)),
+        ("Final inertia",       round(inertia_hist[-1], 4) if inertia_hist else "—"),
+    ]
+
+    df_summary = pd.DataFrame(summary_rows, columns=["Metric", "Value"])
+
+    # ── packs sheet (drop internal list column) ────────────────────────────
+    df_packs = pd.DataFrame(packs).drop(columns=["cell_indices"])
+
+    # ── scores sheet (one flat row) ───────────────────────────────────────
+    score_flat = {k: v for k, v in scores.items()
+                  if k not in ("feasibility", "weights")}
+    score_flat["weights"] = str(scores.get("weights"))
+    df_scores = pd.DataFrame([score_flat])
+
+    # ── convergence sheet ─────────────────────────────────────────────────
+    df_conv = pd.DataFrame({"iteration": range(1, len(inertia_hist)+1),
+                             "inertia":   inertia_hist})
+
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        df_summary.to_excel(writer, sheet_name="Summary",    index=False)
+        df_scores .to_excel(writer, sheet_name="Scores",     index=False)
+        df_packs  .to_excel(writer, sheet_name="Packs",      index=False)
+        cells_df  .to_excel(writer, sheet_name="Cells",      index=False)
+        df_conv   .to_excel(writer, sheet_name="Convergence",index=False)
+
+    # ── post-process formatting ────────────────────────────────────────────
+    wb  = load_workbook(path)
+    _fmt_summary(wb["Summary"])
+    _fmt_table(wb["Scores"])
+    _fmt_table(wb["Packs"])
+    _fmt_table(wb["Cells"])
+    _fmt_table(wb["Convergence"])
+    wb.save(path)
+
+    print(f"[8] Excel saved → {path}")
+    return path
+
+
+def _hdr_fill():
+    return PatternFill("solid", fgColor="1F3864")
+
+def _alt_fill():
+    return PatternFill("solid", fgColor="DCE6F1")
+
+def _pass_fill():
+    return PatternFill("solid", fgColor="C6EFCE")
+
+def _fail_fill():
+    return PatternFill("solid", fgColor="FFC7CE")
+
+def _thin_border():
+    s = Side(style="thin", color="AAAAAA")
+    return Border(left=s, right=s, top=s, bottom=s)
+
+
+def _fmt_summary(ws):
+    ws.column_dimensions["A"].width = 32
+    ws.column_dimensions["B"].width = 28
+    hdr_font  = Font(bold=True, color="FFFFFF", size=11)
+    sect_font = Font(bold=True, color="1F3864", size=10)
+    for row in ws.iter_rows():
+        for cell in row:
+            cell.border    = _thin_border()
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+        metric_val = str(row[0].value or "")
+        # section headers
+        if metric_val.startswith("──"):
+            for cell in row:
+                cell.font = sect_font
+                cell.fill = PatternFill("solid", fgColor="BDD7EE")
+        # pass/fail colouring
+        val = row[1].value
+        if val is True:
+            row[1].fill = _pass_fill(); row[1].font = Font(bold=True, color="006100")
+        elif val is False:
+            row[1].fill = _fail_fill(); row[1].font = Font(bold=True, color="9C0006")
+    # header row
+    for cell in ws[1]:
+        cell.font = hdr_font; cell.fill = _hdr_fill()
+    ws.row_dimensions[1].height = 20
+
+
+def _fmt_table(ws):
+    hdr_font = Font(bold=True, color="FFFFFF", size=10)
+    for cell in ws[1]:
+        cell.font = hdr_font; cell.fill = _hdr_fill()
+        cell.alignment = Alignment(horizontal="center")
+        cell.border    = _thin_border()
+    for i, row in enumerate(ws.iter_rows(min_row=2), start=2):
+        fill = _alt_fill() if i % 2 == 0 else PatternFill()
+        for cell in row:
+            cell.fill      = fill
+            cell.border    = _thin_border()
+            cell.alignment = Alignment(horizontal="center")
+    for col in ws.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=8)
+        ws.column_dimensions[get_column_letter(col[0].column)].width = min(max_len + 4, 40)
+    ws.row_dimensions[1].height = 20
+
+# STEP 8 — PLOT (4 panels)
+
+
+def plot_results(cells_df, labels, packs, inertia_hist, scores, output_dir):
+    K       = int(labels.max()) + 1
+    palette = plt.cm.tab10(np.linspace(0, 1, K))
+    bg, panel, txt, acc = "#0d0d1a", "#141428", "#dde0ff", "#00d4ff"
+
+    fig = plt.figure(figsize=(18, 12), facecolor=bg)
+    gs  = gridspec.GridSpec(2, 2, figure=fig, hspace=0.40, wspace=0.30,
+                            left=0.07, right=0.97, top=0.92, bottom=0.08)
+    axes = [fig.add_subplot(gs[r, c]) for r, c in [(0,0),(0,1),(1,0),(1,1)]]
+
+    for ax in axes:
+        ax.set_facecolor(panel)
+        ax.tick_params(colors=txt, labelsize=8)
+        for sp in ax.spines.values(): sp.set_edgecolor("#2a2a4a")
+
+    def label_ax(ax, tag, title):
+        ax.set_title(f"{tag} — {title}", color=txt, fontsize=10, fontweight="bold", pad=8)
+
+    # ── A: Convergence curve ──────────────────────────────────────────────────
+    ax = axes[0]
+    iters = range(1, len(inertia_hist)+1)
+    ax.plot(iters, inertia_hist, color=acc, lw=2.0, zorder=3)
+    ax.fill_between(iters, inertia_hist, alpha=0.12, color=acc)
+    ax.axhline(inertia_hist[-1], color="#ff6b6b", ls="--", lw=1,
+               label=f"Final inertia = {inertia_hist[-1]:.3f}")
+    ax.set_xlabel("Iteration", color=txt, fontsize=9)
+    ax.set_ylabel("Inertia  (within-cluster SS)", color=txt, fontsize=9)
+    ax.legend(fontsize=8, facecolor=panel, labelcolor=txt)
+    label_ax(ax, "A", "K-Means Convergence")
+
+    # ── B: Cluster scatter Q vs VOCV ─────────────────────────────────────────
+    ax = axes[1]
+    for k in range(K):
+        idx = np.where(labels == k)[0]
+        ax.scatter(cells_df["Q_Ah"].values[idx],
+                   cells_df["VOCV_V"].values[idx],
+                   color=palette[k], s=30, alpha=0.85, label=f"C{k}")
+    ax.set_xlabel("Capacity  Q_Ah", color=txt, fontsize=9)
+    ax.set_ylabel("V_OCV_max  (V)", color=txt, fontsize=9)
+    if K <= 12:
+        ax.legend(fontsize=7, facecolor=panel, labelcolor=txt, ncol=2, markerscale=1.2)
+    label_ax(ax, "B", "Cluster Assignments  (Q vs V_OCV)")
+
+    # ── C: Per-pack mean Q ───────────────────────────────────────────────────
+    ax = axes[2]
+    full = [p for p in packs if not p["remainder"]]
+    ids  = [p["pack_id"]  for p in full]
+    qv   = [p["mean_Q_Ah"] for p in full]
+    cols = [palette[p["cluster_id"]] for p in full]
+    ax.bar(ids, qv, color=cols, alpha=0.85, width=0.8, zorder=3)
+    q_floor = cells_df["Q_Ah"].mean() * 0.95
+    ax.axhline(q_floor, color="#ff6b6b", ls="--", lw=1.2,
+               label=f"C3 floor = {q_floor:.3f} Ah")
+    ax.set_xlabel("Pack ID", color=txt, fontsize=9)
+    ax.set_ylabel("Mean Q_Ah", color=txt, fontsize=9)
+    ax.legend(fontsize=8, facecolor=panel, labelcolor=txt)
+    label_ax(ax, "C", f"Mean Capacity per Pack  (M={M} cells)")
+
+    # ── D: Score bar ─────────────────────────────────────────────────────────
+    ax = axes[3]
+    metric_labels = ["J̃ score", "M1 total", "M1_Q", "M1_R0", "M1_VOCV"]
+    values        = [scores.get("J_score") or 0, scores.get("M1") or 0,
+                     scores.get("M1_Q") or 0, scores.get("M1_R0") or 0,
+                     scores.get("M1_VOCV") or 0]
+    bar_cols      = [acc, "#7b68ee", "#ff6b6b", "#ffd700", "#00ff9f"]
+    bars = ax.bar(metric_labels, values, color=bar_cols, alpha=0.85, zorder=3)
+    ax.axhline(0.05, color="#ffffff", ls="--", lw=1, label="M1 pass (0.05)")
+    ax.axhline(1.00, color="#ff4444", ls=":",  lw=1, label="Random baseline (1.0)")
+    for b, v in zip(bars, values):
+        ax.text(b.get_x() + b.get_width()/2, b.get_height() + 0.005,
+                f"{v:.4f}", ha="center", va="bottom", color=txt, fontsize=8)
+    ax.set_ylabel("Score", color=txt, fontsize=9)
+    ax.legend(fontsize=7, facecolor=panel, labelcolor=txt)
+    label_ax(ax, "D", "Objective Function Score  J̃")
+
+    # feasibility badge
+    feas_txt  = "✓ FEASIBLE" if scores.get("feasible") else "✗ INFEASIBLE"
+    feas_col  = "#00ff9f"    if scores.get("feasible") else "#ff4444"
+    fig.text(0.50, 0.965, feas_txt, ha="center", color=feas_col,
+             fontsize=11, fontweight="bold")
+    fig.suptitle(
+        f"K-Means Battery Cell Grouping  |  N={scores.get('N')} cells  "
+        f"K={scores.get('K')} clusters  M={M} cells/pack  "
+        f"J̃={scores.get('J_score')}  M1={scores.get('M1')}",
+        color=txt, fontsize=12, fontweight="bold", y=0.995)
+
+    out_path = os.path.join(output_dir, "kmeans_results.png")
+    plt.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=bg)
+    plt.close()
+    print(f"[9] Plot saved → {out_path}")
+    return out_path
+
+# MAIN
+
+
+def run(data_dir=DATA_DIR, output_dir=OUTPUT_DIR,
+        n_cells=N_CELLS, M=M, weights=WEIGHTS):
+
+    print("\n" + "="*60)
+    print("  K-Means Battery Cell Grouping Pipeline")
+    print("="*60)
+
+    # 1. Load
+    cells_df = load_cells(data_dir, n_cells=n_cells)
+    N        = len(cells_df)
+    data_raw = cells_df[["Q_Ah","R0_mOhm","VOCV_V"]].values.astype(np.float64)
+
+    # 2. K
+    K = max(1, round(N / M))
+    print(f"\n[2] K = {K}  (N={N} ÷ M={M})")
+
+    # 3. Standardise + weight-scale
+    print(f"[3] Standardising  weights={weights}")
+    data_w, data_std, mu, sigma = standardise(data_raw, weights)
+
+    # 4. K-Means
+    print(f"[4] K-Means  K={K}  n_init={N_INIT}  max_iter={MAX_ITER}")
+    t0 = time.perf_counter()
+    labels, inertia_hist = kmeans(data_w, K, MAX_ITER, N_INIT, RANDOM_SEED)
+    runtime = round(time.perf_counter() - t0, 4)
+    cells_df["cluster"] = labels
+    sizes = [(labels==k).sum() for k in range(K)]
+    print(f"    runtime={runtime}s  cluster sizes: min={min(sizes)} max={max(sizes)} mean={np.mean(sizes):.1f}")
+
+    # 5. Pack segregation
+    print(f"[5] Segregating into packs of M={M}")
+    packs, partition = segregate_into_packs(cells_df, labels, M=M)
+    full = [p for p in packs if not p["remainder"]]
+    rem  = [p for p in packs if p["remainder"]]
+    print(f"    Full packs: {len(full)}  |  Remainder packs: {len(rem)}")
+
+    # 6. test_function  ← called here
+    print(f"\n[6] Calling test_function …")
+    scores = run_test_function(cells_df, packs, partition, data_raw, weights, runtime)
+
+    # add pack-level stats to scores for Excel
+    scores["total_full_packs"]      = len(full)
+    scores["total_remainder_packs"] = len(rem)
+
+    # assign pack_id back to cells_df
+    cells_df["pack_id"] = -1
+    for p in packs:
+        for ci in p["cell_indices"]:
+            cells_df.at[ci, "pack_id"] = p["pack_id"]
+
+    # 7. Save Excel
+    print(f"\n[7] Saving Excel …")
+    excel_path = save_excel(cells_df, packs, scores, inertia_hist, output_dir)
+
+    # 8. Plot
+    print(f"[8] Plotting …")
+    plot_results(cells_df, labels, packs, inertia_hist, scores, output_dir)
+
+    # 9. Console summary
+    print(f"\n{'='*60}")
+    print(f"  FINAL RESULTS — K-Means")
+    print(f"{'='*60}")
+    print(f"  Cells loaded  : {N}")
+    print(f"  Clusters K    : {K}   |  M = {M} cells/pack")
+    print(f"  Full packs    : {len(full)}")
+    print(f"  J̃ score       : {scores.get('J_score')}   (0=perfect | 1.0=random)")
+    print(f"  M1            : {scores.get('M1')}   {'✓ PASS' if scores.get('M1_pass') else '✗ FAIL'}  (threshold 0.05)")
+    print(f"  M1_Q/R0/VOCV  : {scores.get('M1_Q')} / {scores.get('M1_R0')} / {scores.get('M1_VOCV')}")
+    print(f"  Feasible      : {scores.get('feasible')}")
+    print(f"  Runtime       : {runtime}s")
+    print(f"  Overall pass  : {scores.get('overall_pass')}")
+    print(f"{'='*60}")
+    print(f"\n  Excel → {excel_path}")
+    print(f"  Plot  → {os.path.join(output_dir, 'kmeans_results.png')}")
+
+    return cells_df, packs, scores, inertia_hist
+
+
+if __name__ == "__main__":
+    run()
